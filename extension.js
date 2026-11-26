@@ -94,14 +94,32 @@ const indexByTitle = () => {
   return index
 }
 
+// Titre d'onglet -> session. L'extension Claude tronque les titres longs avec « … » :
+// on cherche alors les titres qui commencent pareil, le plus récent gagnant.
+const lookup = (index, label) => {
+  const exact = index.get(label)
+  if (exact) return exact
+  if (!label.endsWith('…')) return undefined
+  const prefix = label.slice(0, -1).trimEnd()
+  let best
+  for (const [title, hit] of index) {
+    if (title.startsWith(prefix) && (!best || hit.mtimeMs > best.mtimeMs)) best = { ...hit, title }
+  }
+  return best
+}
+
+// Un onglet ouvert correspond-il à ce titre complet ?
+const sameTab = (label, title) =>
+  label === title || (label.endsWith('…') && title.startsWith(label.slice(0, -1).trimEnd()))
+
 const readState = () => {
   try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')) } catch { return { sessions: [] } }
 }
 
 // Écriture atomique : fichier temporaire puis renommage.
-const writeState = sessions => {
+const writeState = (sessions, seen) => {
   const tmp = `${stateFile}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify({ updated: new Date().toISOString(), sessions }, null, 1))
+  fs.writeFileSync(tmp, JSON.stringify({ updated: new Date().toISOString(), folder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath, sessions, seen }, null, 1))
   fs.renameSync(tmp, stateFile)
 }
 
@@ -111,16 +129,20 @@ const record = () => {
   const sessions = []
   for (const title of openTitles()) {
     if (UNTITLED.has(title)) continue
-    const hit = index.get(title)
-    if (hit) sessions.push({ sessionId: hit.sessionId, title })
+    const hit = lookup(index, title)
+    if (hit) sessions.push({ sessionId: hit.sessionId, title: hit.title ?? title })
     else log.appendLine(`Onglet sans conversation trouvée : ${title}`)
   }
-  writeState(sessions)
+  // Relevé de diagnostic : ce que VS Code montre comme onglets (type + titre).
+  const seen = vscode.window.tabGroups.all.flatMap(g => g.tabs).map(t => ({
+    label: t.label, kind: t.input?.constructor?.name, viewType: t.input?.viewType,
+  }))
+  writeState(sessions, seen)
 }
 
 const restore = async () => {
-  const open = new Set(openTitles())
-  const missing = readState().sessions.filter(s => !open.has(s.title))
+  const open = openTitles()
+  const missing = readState().sessions.filter(s => !open.some(label => sameTab(label, s.title)))
   for (const s of missing) {
     if (!/^[0-9a-f-]{36}$/i.test(s.sessionId)) continue
     try {
@@ -139,7 +161,9 @@ const debounced = () => { clearTimeout(timer); timer = setTimeout(() => { try { 
 function activate(context) {
   log = vscode.window.createOutputChannel('Onglets Claude')
   context.subscriptions.push(log)
-  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '(aucun dossier)'
+  // path.resolve retire la barre finale : « /home/x/ » et « /home/x » = même dossier.
+  const raw = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+  const folder = raw ? path.resolve(raw) : '(aucun dossier)'
   const key = crypto.createHash('sha256').update(folder).digest('hex').slice(0, 16)
   fs.mkdirSync(context.globalStorageUri.fsPath, { recursive: true })
   stateFile = path.join(context.globalStorageUri.fsPath, `onglets-${key}.json`)

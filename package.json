@@ -2,7 +2,7 @@
   "name": "zyphro-onglets",
   "displayName": "Onglets Claude synchronisés",
   "description": "Rouvre sur chaque poste les conversations Claude Code ouvertes sur l'autre, pour un même serveur Remote.",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "publisher": "zyphro",
   "license": "SEE LICENSE IN LICENSE.md",
   "engines": { "vscode": "^1.90.0" },
