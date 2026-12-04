@@ -22,10 +22,12 @@ const vscode = {
   TabInputTerminal, TabInputWebview,
   TerminalLocation: { Editor: 2 },
   TerminalExitReason: { Shutdown: 1 },
+  StatusBarAlignment: { Left: 1 },
   ThemeIcon: class { constructor(id) { this.id = id } },
   window: {
     tabGroups: { get all() { return [{ tabs }] }, onDidChangeTabs: f => { onTabs = f; return { dispose() {} } } },
     get terminals() { return terminals },
+    createStatusBarItem: () => ({ show() {}, dispose() {} }),
     onDidCloseTerminal: () => ({ dispose() {} }),
     createOutputChannel: () => ({ appendLine: l => console.log('  [log]', l), dispose() {} }),
     createTerminal(o) {

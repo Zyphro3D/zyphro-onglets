@@ -254,6 +254,14 @@ function activate(context) {
     }),
   )
 
+  // Bouton dans la barre du bas : nouvelle conversation qui continue sans VS Code.
+  const bouton = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100)
+  bouton.text = '$(comment-discussion) Conversation tmux'
+  bouton.tooltip = 'Nouvelle conversation Claude qui continue quand VS Code est fermé (Ctrl+Alt+N)'
+  bouton.command = 'zyphroOnglets.nouvelle'
+  bouton.show()
+  context.subscriptions.push(bouton)
+
   setTimeout(async () => {
     try { await restore() } catch (e) { log.appendLine(e.message) }
     restoring = false

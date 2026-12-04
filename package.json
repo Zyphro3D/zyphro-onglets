@@ -2,7 +2,7 @@
   "name": "zyphro-onglets",
   "displayName": "Onglets Claude synchronisés",
   "description": "Rouvre sur chaque poste les conversations Claude Code ouvertes sur l'autre, et affiche dans des onglets des conversations tmux qui continuent quand VS Code est fermé.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "zyphro",
   "license": "SEE LICENSE IN LICENSE.md",
   "engines": {
@@ -39,6 +39,12 @@
           "description": "Lanceur d'une vue de conversation tmux (vide : ~/.local/bin/cct-vue)."
         }
       }
-    }
+    },
+    "keybindings": [
+      {
+        "command": "zyphroOnglets.nouvelle",
+        "key": "ctrl+alt+n"
+      }
+    ]
   }
 }
