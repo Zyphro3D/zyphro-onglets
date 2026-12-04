@@ -10,12 +10,20 @@ const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const crypto = require('crypto')
+const { execFile } = require('child_process')
 
 const CLAUDE_VIEW = 'claudeVSCodePanel'
 const UNTITLED = new Set(['Claude Code', 'Untitled', ''])
 const TAIL = 512 * 1024 // les titres sont répétés dans le fichier : la fin suffit en général
 const MAX_AGE_DAYS = 14
 const START_DELAY_MS = 4000 // laisse l'extension Claude restaurer ses propres onglets
+
+// Conversations « tmux » : un onglet terminal VS Code affiche une conversation qui tourne
+// dans tmux (lanceur cct-vue). Fermer l'onglet ou VS Code ne l'arrête pas.
+const NOM_OK = /^[A-Za-z0-9_-]+$/
+const vueCmd = () =>
+  vscode.workspace.getConfiguration('zyphroOnglets').get('cctVue') ||
+  path.join(os.homedir(), '.local', 'bin', 'cct-vue')
 
 let log
 let stateFile
@@ -30,6 +38,37 @@ const openTitles = () =>
     .flatMap(g => g.tabs)
     .filter(isClaudeTab)
     .map(t => t.label.trim())
+
+// Terminaux ouverts par cette extension, dans l'ordre des onglets.
+const isVue = term => term.creationOptions?.shellPath === vueCmd() && NOM_OK.test(term.name)
+const openVues = () => {
+  const vues = new Set(vscode.window.terminals.filter(isVue).map(t => t.name))
+  return vscode.window.tabGroups.all
+    .flatMap(g => g.tabs)
+    .filter(t => t.input instanceof vscode.TabInputTerminal && vues.has(t.label))
+    .map(t => t.label)
+}
+
+// Conversations qui tournent dans tmux (session « claude » de cct), avec leur état.
+const tmuxConvs = () => new Promise(resolve => {
+  execFile('tmux', ['list-windows', '-t', '=claude', '-F', '#W\t#{@etat}'], { timeout: 5000 }, (err, out) => {
+    if (err) return resolve([])
+    resolve(out.split('\n').filter(Boolean).map(l => { const [nom, etat] = l.split('\t'); return { nom, etat } }))
+  })
+})
+
+const ouvrirVue = (nom, extra = []) => {
+  const term = vscode.window.createTerminal({
+    name: nom,
+    shellPath: vueCmd(),
+    shellArgs: [nom, ...extra],
+    location: vscode.TerminalLocation.Editor,
+    iconPath: new vscode.ThemeIcon('comment-discussion'),
+    isTransient: true, // VS Code ne la ranime pas lui-même : c'est restore() qui la rattache
+  })
+  term.show()
+  return term
+}
 
 // Dernier titre d'une session (renommage prioritaire sur le titre automatique).
 const readTitle = file => {
@@ -113,13 +152,13 @@ const sameTab = (label, title) =>
   label === title || (label.endsWith('…') && title.startsWith(label.slice(0, -1).trimEnd()))
 
 const readState = () => {
-  try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')) } catch { return { sessions: [] } }
+  try { return { sessions: [], vues: [], ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) } } catch { return { sessions: [], vues: [] } }
 }
 
 // Écriture atomique : fichier temporaire puis renommage.
-const writeState = (sessions, seen) => {
+const writeState = (sessions, vues, seen) => {
   const tmp = `${stateFile}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify({ updated: new Date().toISOString(), folder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath, sessions, seen }, null, 1))
+  fs.writeFileSync(tmp, JSON.stringify({ updated: new Date().toISOString(), folder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath, sessions, vues, seen }, null, 1))
   fs.renameSync(tmp, stateFile)
 }
 
@@ -137,7 +176,7 @@ const record = () => {
   const seen = vscode.window.tabGroups.all.flatMap(g => g.tabs).map(t => ({
     label: t.label, kind: t.input?.constructor?.name, viewType: t.input?.viewType,
   }))
-  writeState(sessions, seen)
+  writeState(sessions, openVues(), seen)
 }
 
 const restore = async () => {
@@ -152,7 +191,18 @@ const restore = async () => {
       log.appendLine(`Échec à l'ouverture de ${s.title} : ${err.message}`)
     }
   }
-  return missing.length
+  // Conversations tmux, dans l'ordre noté. Une conversation finie (/exit) n'est pas recréée.
+  const vivantes = new Set((await tmuxConvs()).map(c => c.nom))
+  const ouvertes = new Set(openVues())
+  let n = missing.length
+  for (const nom of readState().vues) {
+    if (ouvertes.has(nom) || !NOM_OK.test(nom)) continue
+    if (!vivantes.has(nom)) { log.appendLine(`Conversation tmux finie, onglet non rouvert : ${nom}`); continue }
+    ouvrirVue(nom)
+    log.appendLine(`Rattachée : ${nom}`)
+    n++
+  }
+  return n
 }
 
 let timer
@@ -168,8 +218,33 @@ function activate(context) {
   fs.mkdirSync(context.globalStorageUri.fsPath, { recursive: true })
   stateFile = path.join(context.globalStorageUri.fsPath, `onglets-${key}.json`)
 
+  const dossier = raw ? ['--dir', raw] : []
   context.subscriptions.push(
     vscode.window.tabGroups.onDidChangeTabs(debounced),
+    // VS Code qui s'arrête ferme ses terminaux : ne pas noter ces fermetures-là,
+    // sinon la liste des onglets serait vidée juste avant la réouverture.
+    vscode.window.onDidCloseTerminal(t => {
+      if (t.exitStatus?.reason === vscode.TerminalExitReason?.Shutdown) { restoring = true; clearTimeout(timer) }
+    }),
+    vscode.commands.registerCommand('zyphroOnglets.nouvelle', async () => {
+      const prises = new Set((await tmuxConvs()).map(c => c.nom))
+      const nom = await vscode.window.showInputBox({
+        title: 'Nouvelle conversation (continue quand VS Code est fermé)',
+        prompt: 'Nom court : lettres, chiffres, - et _',
+        validateInput: v => !NOM_OK.test(v) ? 'Lettres, chiffres, - et _ seulement' : prises.has(v) ? 'Ce nom tourne déjà : « Ouvrir une conversation »' : undefined,
+      })
+      if (nom) ouvrirVue(nom, dossier)
+    }),
+    vscode.commands.registerCommand('zyphroOnglets.ouvrir', async () => {
+      const ouvertes = new Set(openVues())
+      const convs = (await tmuxConvs()).filter(c => !ouvertes.has(c.nom))
+      if (!convs.length) return vscode.window.showInformationMessage('Aucune autre conversation tmux en cours.')
+      const etat = { fini: '● réponse prête', question: '● attend ta réponse' }
+      const pick = await vscode.window.showQuickPick(
+        convs.map(c => ({ label: c.nom, description: etat[c.etat] || '' })),
+        { title: 'Ouvrir une conversation en cours' })
+      if (pick) ouvrirVue(pick.label)
+    }),
     vscode.commands.registerCommand('zyphroOnglets.sync', async () => {
       restoring = true
       const n = await restore()

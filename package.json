@@ -1,17 +1,44 @@
 {
   "name": "zyphro-onglets",
   "displayName": "Onglets Claude synchronisés",
-  "description": "Rouvre sur chaque poste les conversations Claude Code ouvertes sur l'autre, pour un même serveur Remote.",
-  "version": "0.1.3",
+  "description": "Rouvre sur chaque poste les conversations Claude Code ouvertes sur l'autre, et affiche dans des onglets des conversations tmux qui continuent quand VS Code est fermé.",
+  "version": "0.2.0",
   "publisher": "zyphro",
   "license": "SEE LICENSE IN LICENSE.md",
-  "engines": { "vscode": "^1.90.0" },
-  "extensionKind": ["workspace"],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
   "main": "./extension.js",
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "commands": [
-      { "command": "zyphroOnglets.sync", "title": "Onglets Claude : synchroniser maintenant" }
-    ]
+      {
+        "command": "zyphroOnglets.sync",
+        "title": "Onglets Claude : synchroniser maintenant"
+      },
+      {
+        "command": "zyphroOnglets.nouvelle",
+        "title": "Onglets Claude : nouvelle conversation (continue sans VS Code)"
+      },
+      {
+        "command": "zyphroOnglets.ouvrir",
+        "title": "Onglets Claude : ouvrir une conversation en cours"
+      }
+    ],
+    "configuration": {
+      "title": "Onglets Claude",
+      "properties": {
+        "zyphroOnglets.cctVue": {
+          "type": "string",
+          "default": "",
+          "description": "Lanceur d'une vue de conversation tmux (vide : ~/.local/bin/cct-vue)."
+        }
+      }
+    }
   }
 }
