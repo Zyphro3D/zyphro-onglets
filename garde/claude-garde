@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""claude-garde : garde les conversations de l'extension Claude Code en vie quand VS Code se ferme.
+
+À déclarer dans le réglage VS Code « claudeCode.claudeProcessWrapper » (portée machine).
+L'extension lance alors « claude-garde <claude fourni> <arguments> » au lieu de Claude Code.
+
+Fonctionnement :
+- Les lancements ordinaires (version, connexion…) passent tels quels (exec).
+- Une conversation (--input-format stream-json) tourne dans un gardien détaché de VS Code
+  (nouvelle session Unix) ; ce lanceur ne fait que relayer l'entrée et la sortie.
+- Si VS Code se ferme ou si l'onglet se ferme pendant une réponse, le gardien laisse la
+  réponse aller au bout (Claude écrit lui-même l'historique), puis arrête Claude.
+- Une demande d'autorisation ou une question arrivée sans VS Code attend : elle est reposée
+  à la réouverture. Les crochets de l'extension reçoivent « rien à signaler ».
+- À la réouverture, l'extension relance « --resume ID » : si le gardien de ID tourne encore,
+  ce lanceur s'y rattache (le gardien rejoue la réponse d'initialisation déjà reçue).
+Journal : ~/.cache/claude-garde/journal.log
+"""
+import json
+import os
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+DOSSIER = os.path.join(os.path.expanduser('~'), '.cache', 'claude-garde')
+# s sans aucune sortie de Claude (ni processus enfant) avant d'arrêter une conversation sans VS Code.
+# Long exprès : Claude finit souvent son tour puis se relance seul quand une tâche de fond se termine.
+REPOS = int(os.environ.get('GARDE_REPOS', '600'))
+ATTENTE_MAX = 12 * 3600  # s : au-delà, une conversation orpheline qui attend une réponse est arrêtée
+REPONSE_AUTO = ('hook_callback', 'mcp_message')  # demandes qui ne peuvent pas attendre VS Code
+
+
+def journal(msg):
+    try:
+        with open(os.path.join(DOSSIER, 'journal.log'), 'a') as f:
+            f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} [{os.getpid()}] {msg}\n')
+    except OSError:
+        pass
+
+
+def valeur(args, opt):
+    for i, a in enumerate(args):
+        if a == opt and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith(opt + '='):
+            return a.split('=', 1)[1]
+    return None
+
+
+def trame(canal, data):
+    return canal + struct.pack('>I', len(data)) + data
+
+
+def chemin(sid):
+    return os.path.join(DOSSIER, f'{sid}.sock')
+
+
+# ---------- côté VS Code : le lanceur relaie ----------
+
+def relayer(s):
+    """Relaie stdin vers le gardien, ses trames vers stdout/stderr. Retourne le code de sortie."""
+    sel = selectors.DefaultSelector()
+    sel.register(0, selectors.EVENT_READ, 'in')
+    sel.register(s, selectors.EVENT_READ, 'sock')
+    tampon = b''
+    while True:
+        for cle, _ in sel.select():
+            if cle.data == 'in':
+                data = os.read(0, 65536)
+                if data:
+                    s.sendall(data)
+                else:
+                    sel.unregister(0)
+                    s.shutdown(socket.SHUT_WR)
+                continue
+            data = s.recv(65536)
+            if not data:
+                return 1
+            tampon += data
+            while len(tampon) >= 5:
+                n = struct.unpack('>I', tampon[1:5])[0]
+                if len(tampon) < 5 + n:
+                    break
+                canal, contenu, tampon = tampon[:1], tampon[5:5 + n], tampon[5 + n:]
+                if canal == b'o':
+                    ecrire_tout(1, contenu)
+                elif canal == b'e':
+                    ecrire_tout(2, contenu)
+                elif canal == b'x':
+                    return int(contenu.decode() or 1)
+
+
+def ecrire_tout(fd, data):
+    while data:
+        n = os.write(fd, data)
+        data = data[n:]
+
+
+def se_rattacher(sid):
+    """Se connecte au gardien de sid s'il tourne et accepte. Retourne la socket ou None."""
+    p = chemin(sid)
+    if not os.path.exists(p):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(p)
+        if s.recv(1) == b'+':
+            return s
+    except OSError:
+        pass
+    s.close()
+    # Gardien en train de finir : attendre qu'il libère la conversation.
+    for _ in range(1200):
+        if not os.path.exists(p):
+            break
+        time.sleep(0.1)
+    return None
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print('usage : claude-garde CLAUDE [ARGUMENTS…]', file=sys.stderr)
+        return 2
+    if valeur(args, '--input-format') != 'stream-json':
+        os.execvp(args[0], args)
+    os.makedirs(DOSSIER, mode=0o700, exist_ok=True)
+    sid = valeur(args, '--resume')
+    if sid and '--fork-session' not in args:
+        s = se_rattacher(sid)
+        if s:
+            journal(f'rattaché à {sid}')
+            return relayer(s)
+    a, b = socket.socketpair()
+    pid = os.fork()
+    if pid == 0:
+        a.close()
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        nul = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(nul, fd)
+        try:
+            Gardien(args, b).tourner()
+        except Exception as e:  # noqa: BLE001 - dernier filet : tracer avant de mourir
+            journal(f'erreur du gardien : {e!r}')
+        os._exit(0)
+    b.close()
+    os.waitpid(pid, 0)
+    if a.recv(1) != b'+':
+        return 1
+    return relayer(a)
+
+
+# ---------- côté gardien ----------
+
+class Gardien:
+    def __init__(self, args, client):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.sel = selectors.DefaultSelector()
+        self.sel.register(self.proc.stdout, selectors.EVENT_READ, 'out')
+        self.sel.register(self.proc.stderr, selectors.EVENT_READ, 'err')
+        self.client = None
+        self.client_fini = False      # VS Code a fermé son entrée
+        self.tampon_client = b''
+        self.tampon_out = b''
+        self.occupe = False           # une réponse est en cours
+        self.derniere = time.time()
+        self.orphelin_depuis = None
+        self.entree_fermee = False
+        self.sid = None
+        self.ecoute = None
+        self.init_id = None
+        self.init_reponse = None      # réponse d'initialisation, rejouée au rattachement
+        self.attend_init = False
+        self.en_attente = {}          # request_id -> (sous-type, ligne) des demandes de Claude sans réponse
+        self.brancher(client)
+        journal(f'conversation lancée (claude pid {self.proc.pid})')
+
+    # --- client (VS Code) ---
+    def brancher(self, client, rattachement=False):
+        client.sendall(b'+')
+        self.client = client
+        self.client_fini = False
+        self.tampon_client = b''
+        self.orphelin_depuis = None
+        self.sel.register(client, selectors.EVENT_READ, 'client')
+        if rattachement:
+            self.attend_init = self.init_reponse is not None
+            if not self.attend_init:
+                self.reposer()
+
+    def reposer(self):
+        for _, ligne in list(self.en_attente.values()):
+            self.vers_client(b'o', ligne + b'\n')
+
+    def debrancher(self, pourquoi):
+        if self.client is None:
+            return
+        try:
+            self.sel.unregister(self.client)
+        except (KeyError, ValueError):
+            pass
+        self.client.close()
+        self.client = None
+        self.orphelin_depuis = time.time()
+        journal(f'VS Code parti ({pourquoi}) ; réponse en cours : {"oui" if self.occupe else "non"} ; conversation {self.sid}')
+        for rid, (sous_type, _) in list(self.en_attente.items()):
+            if sous_type in REPONSE_AUTO:
+                self.repondre_auto(rid, sous_type)
+
+    def vers_client(self, canal, data):
+        if self.client is None:
+            return
+        try:
+            self.client.sendall(trame(canal, data))
+        except OSError:
+            self.debrancher('écriture impossible')
+
+    def repondre_auto(self, rid, sous_type):
+        if sous_type == 'hook_callback':
+            rep = {'subtype': 'success', 'request_id': rid, 'response': {}}
+        else:
+            rep = {'subtype': 'error', 'request_id': rid, 'error': 'VS Code est fermé'}
+        self.en_attente.pop(rid, None)
+        self.vers_claude((json.dumps({'type': 'control_response', 'response': rep}) + '\n').encode())
+
+    def vers_claude(self, data):
+        if self.entree_fermee:
+            return
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except OSError:
+            self.entree_fermee = True
+
+    def ligne_du_client(self, ligne):
+        try:
+            m = json.loads(ligne)
+        except ValueError:
+            m = {}
+        t = m.get('type')
+        req = m.get('request') or {}
+        if t == 'control_request' and req.get('subtype') == 'initialize':
+            if self.attend_init:
+                rep = json.loads(json.dumps(self.init_reponse))
+                rep['response']['request_id'] = m.get('request_id')
+                self.vers_client(b'o', (json.dumps(rep) + '\n').encode())
+                self.attend_init = False
+                self.reposer()
+                return
+            self.init_id = m.get('request_id')
+        elif t == 'control_response':
+            self.en_attente.pop((m.get('response') or {}).get('request_id'), None)
+        elif t == 'user':
+            self.occupe = True
+            self.derniere = time.time()
+        self.vers_claude(ligne + b'\n')
+
+    # --- Claude ---
+    def ligne_de_claude(self, ligne):
+        try:
+            m = json.loads(ligne)
+        except ValueError:
+            m = {}
+        t = m.get('type')
+        self.derniere = time.time()
+        if t == 'control_response' and self.init_reponse is None and (m.get('response') or {}).get('request_id') == self.init_id:
+            self.init_reponse = m
+        elif t == 'system' and m.get('subtype') == 'init' and m.get('session_id'):
+            self.ecouter(m['session_id'])
+        elif t == 'result':
+            self.occupe = False
+            self.derniere = time.time()
+        elif t in ('assistant', 'stream_event'):
+            self.occupe = True
+            self.derniere = time.time()
+        elif t == 'control_request':
+            sous_type = (m.get('request') or {}).get('subtype')
+            rid = m.get('request_id')
+            if self.client is None and sous_type in REPONSE_AUTO:
+                self.repondre_auto(rid, sous_type)
+                return
+            self.en_attente[rid] = (sous_type, ligne)
+            if self.client is None:
+                journal(f'{sous_type} en attente de VS Code ({self.sid})')
+        if not self.attend_init:
+            self.vers_client(b'o', ligne + b'\n')
+
+    def ecouter(self, sid):
+        if sid == self.sid:
+            return
+        self.fermer_ecoute()
+        self.sid = sid
+        p = chemin(sid)
+        if os.path.exists(p):
+            essai = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                essai.connect(p)
+                essai.close()
+                journal(f'{sid} déjà gardée par un autre gardien : pas de rattachement possible ici')
+                return
+            except OSError:
+                os.unlink(p)  # reste d'un gardien mort
+        self.ecoute = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.ecoute.bind(p)
+        os.chmod(p, 0o600)
+        self.ecoute.listen(4)
+        self.sel.register(self.ecoute, selectors.EVENT_READ, 'ecoute')
+
+    def fermer_ecoute(self):
+        if self.ecoute is None:
+            return
+        self.sel.unregister(self.ecoute)
+        self.ecoute.close()
+        try:
+            os.unlink(chemin(self.sid))
+        except OSError:
+            pass
+        self.ecoute = None
+
+    def accepter(self):
+        c, _ = self.ecoute.accept()
+        if self.client is not None or self.entree_fermee:
+            c.sendall(b'-')
+            c.close()
+            return
+        journal(f'VS Code revenu sur {self.sid}')
+        self.brancher(c, rattachement=True)
+
+    # --- boucle ---
+    def tourner(self):
+        while True:
+            for cle, _ in self.sel.select(timeout=1):
+                if cle.data == 'out':
+                    data = os.read(self.proc.stdout.fileno(), 1 << 20)
+                    if not data:
+                        return self.finir()
+                    self.tampon_out += data
+                    *lignes, self.tampon_out = self.tampon_out.split(b'\n')
+                    for ligne in lignes:
+                        if ligne:
+                            self.ligne_de_claude(ligne)
+                elif cle.data == 'err':
+                    data = os.read(self.proc.stderr.fileno(), 65536)
+                    if not data:
+                        self.sel.unregister(self.proc.stderr)
+                    elif self.client is not None:
+                        self.vers_client(b'e', data)
+                elif cle.data == 'ecoute':
+                    self.accepter()
+                elif cle.data == 'client':
+                    try:
+                        data = self.client.recv(1 << 20)
+                    except OSError:
+                        data = None
+                    if data is None:
+                        self.debrancher('connexion coupée')
+                    elif not data:
+                        # VS Code a fermé son entrée : il ne lira peut-être plus rien.
+                        self.client_fini = True
+                        self.sel.unregister(self.client)
+                    else:
+                        self.tampon_client += data
+                        *lignes, self.tampon_client = self.tampon_client.split(b'\n')
+                        for ligne in lignes:
+                            if ligne:
+                                self.ligne_du_client(ligne)
+            self.surveiller()
+
+    def surveiller(self):
+        if self.entree_fermee:
+            return
+        orphelin = self.client is None or self.client_fini
+        if not orphelin:
+            return
+        maintenant = time.time()
+        attend_reponse = any(st not in REPONSE_AUTO for st, _ in self.en_attente.values())
+        if not self.occupe and not attend_reponse and maintenant - self.derniere >= REPOS and not self.a_des_enfants():
+            # La socket reste ouverte jusqu'à la sortie de Claude : un VS Code qui revient
+            # attend la fin au lieu de lancer un second Claude sur la même conversation.
+            journal(f'fin de conversation sans VS Code : arrêt propre de Claude ({self.sid})')
+            self.entree_fermee = True
+            self.proc.stdin.close()
+        elif self.client is None and self.orphelin_depuis and maintenant - self.orphelin_depuis > ATTENTE_MAX:
+            journal(f'attente trop longue sans VS Code : arrêt de Claude ({self.sid})')
+            self.fermer_ecoute()
+            self.entree_fermee = True
+            self.proc.terminate()
+
+    def a_des_enfants(self):
+        """Vrai si Claude a une commande en cours, y compris en tâche de fond : un shell enfant.
+        Les autres enfants (serveurs MCP) vivent autant que Claude et ne comptent pas."""
+        try:
+            for t in os.listdir(f'/proc/{self.proc.pid}/task'):
+                with open(f'/proc/{self.proc.pid}/task/{t}/children') as f:
+                    for enfant in f.read().split():
+                        try:
+                            with open(f'/proc/{enfant}/comm') as c:
+                                if c.read().strip() in ('bash', 'sh', 'zsh', 'dash'):
+                                    return True
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        return False
+
+    def finir(self):
+        try:
+            code = self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            code = self.proc.wait()
+        self.fermer_ecoute()
+        self.vers_client(b'x', str(code if code >= 0 else 128 - code).encode())
+        journal(f'Claude terminé (code {code}) ; conversation {self.sid}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())
