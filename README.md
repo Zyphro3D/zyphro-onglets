@@ -12,6 +12,8 @@ Extension VS Code pour qui ouvre le même serveur en Remote depuis plusieurs pos
 
 Tests : `node test.js` (index des titres), `node test-vues.js` (conversations tmux, avec `TMUX_TMPDIR` jetable et un faux `claude`).
 
+Essais du gardien (lancent un vrai Claude, modèle haiku) : `python3 garde/essai_garde.py DOSSIER detache|rattache|permission` et `GARDE_REPOS=15 python3 garde/essai_fond.py DOSSIER`.
+
 Construction : `python3 build.py`, puis installation du `.vsix` sur le serveur.
 
 Licence : PolyForm Noncommercial 1.0.0.
