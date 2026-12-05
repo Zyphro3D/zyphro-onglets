@@ -53,9 +53,10 @@ def dire(e, texte):
 
 
 marque = os.path.join(TRAVAIL, f'marque-{scenario}.txt')
-consigne = (f'Run exactly this bash command with the Bash tool, nothing else: sleep 12; echo FINI > {marque}  '
+attente = 40 if scenario == 'recharge' else 12
+consigne = (f'Run exactly this bash command with the Bash tool, nothing else: sleep {attente}; echo FINI > {marque}  '
             'Then reply with the single word: termine')
-extra = ['--allowedTools', 'Bash'] if scenario in ('detache', 'rattache') else ['--permission-mode', 'default']
+extra = ['--allowedTools', 'Bash'] if scenario in ('detache', 'rattache', 'recharge') else ['--permission-mode', 'default']
 e = Ext(extra)
 r = init(e, 'init-1'); print('init 1 :', 'ok' if r else 'RIEN')
 dire(e, consigne)
@@ -67,6 +68,19 @@ if scenario == 'permission':
 else:
     e.lire(lambda m: m.get('type') == 'assistant' and any(c.get('type') == 'tool_use' for c in m['message']['content']), 90)
     print('outil Bash lancé')
+if scenario == 'recharge':
+    # Fenêtre rechargée : l'ancien lanceur ferme son entrée mais reste en vie, et Claude
+    # n'écrit rien pendant la commande. Le nouveau VS Code doit être servi en moins de 60 s.
+    e.p.stdin.close(); print('entrée de l\'ancien VS Code fermée', time.strftime('%T'))
+    time.sleep(3)
+    debut = time.time()
+    e2 = Ext(['--resume', sid] + extra)
+    r = init(e2, 'init-2')
+    print('init 2 :', r and r['response'].get('request_id'), f'en {time.time() - debut:.1f} s')
+    res = e2.lire(lambda m: m.get('type') == 'result', 120)
+    print('résultat reçu après retour :', res and res.get('result'))
+    e2.tuer(); e.tuer()  # le gardien de test finit seul (GARDE_REPOS)
+    sys.exit(0)
 e.tuer(); print('VS Code tué', time.strftime('%T'))
 
 if scenario == 'detache':

@@ -328,6 +328,11 @@ class Gardien:
 
     def accepter(self):
         c, _ = self.ecoute.accept()
+        if self.client is not None and self.client_fini and not self.entree_fermee:
+            # L'ancien VS Code a fermé son entrée (fenêtre rechargée) : sa socket peut rester
+            # ouverte tant que Claude n'écrit rien. Sans cette relève, le nouveau VS Code
+            # attendait au-delà de ses 60 s d'initialisation.
+            self.debrancher('remplacé par un nouveau VS Code')
         if self.client is not None or self.entree_fermee:
             c.sendall(b'-')
             c.close()
