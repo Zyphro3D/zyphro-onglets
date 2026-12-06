@@ -110,11 +110,22 @@ def se_rattacher(sid):
         s.connect(p)
         if s.recv(1) == b'+':
             return s
+    except (ConnectionRefusedError, FileNotFoundError):
+        # Personne n'écoute : reste d'un gardien mort (redémarrage de la machine, arrêt brutal).
+        # Avant, on attendait 120 s que le fichier disparaisse, ce qui n'arrivait jamais :
+        # l'extension abandonnait à 60 s (« didn't finish starting in time »).
+        s.close()
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        return None
     except OSError:
         pass
     s.close()
-    # Gardien en train de finir : attendre qu'il libère la conversation.
-    for _ in range(1200):
+    # Gardien vivant en train de finir : attendre qu'il libère la conversation,
+    # sous les 60 s d'initialisation de l'extension.
+    for _ in range(500):
         if not os.path.exists(p):
             break
         time.sleep(0.1)
